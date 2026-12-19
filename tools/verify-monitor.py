@@ -5,6 +5,7 @@ import math
 import os
 import subprocess
 import threading
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -44,16 +45,11 @@ with launcher.Player(checkout=True) as app:
         assert b'data-linux-audio="1"' in response.read()
     # No audio is read just by loading the page.
     assert not app.capture.locked()
-    with subprocess.Popen(['pacat', '--playback', '--raw', '--rate=48000', '--format=s16le',
-                           '--channels=1', '--latency-msec=80'], stdin=subprocess.PIPE) as playback:
-        def play():
-            try:
-                for _ in range(6):
-                    playback.stdin.write(tone.tobytes())
-            except (BrokenPipeError, ValueError):
-                pass
-        writer = threading.Thread(target=play)
-        writer.start()
+    with tempfile.TemporaryFile() as fixture:
+        fixture.write(tone.tobytes()*6)
+        fixture.seek(0)
+        playback = subprocess.Popen(['pacat', '--playback', '--raw', '--rate=48000', '--format=s16le',
+                                     '--channels=1', '--latency-msec=80'], stdin=fixture)
         try:
             with open_url(url + 'speaker.pcm', 'POST', app.origin) as response:
                 for _ in range(40):
@@ -69,6 +65,6 @@ with launcher.Player(checkout=True) as app:
             app.capture.release()
         finally:
             playback.terminate()
-            writer.join(3)
+            playback.wait(timeout=3)
     app.shutdown()
 print('PASS private link, origin, file allowlist, explicit capture and cleanup')
