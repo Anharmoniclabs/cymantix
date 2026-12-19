@@ -21,7 +21,8 @@ class AudioContext{
 }
 class PhysicalPlateModel{configure(){}}
 const mediaDevices={getDisplayMedia:async()=>({getAudioTracks:()=>[],getTracks:()=>[]}),enumerateDevices:async()=>[{kind:'audioinput',deviceId:'test-monitor',label:'Monitor of test output'}]};
-const sandbox={Option,document:{getElementById:element,createElement:()=>element('offscreen')},window:{AudioContext},navigator:{mediaDevices},URL:{createObjectURL:()=> 'blob:test',revokeObjectURL(){}},fetch:async()=>failed?{ok:false}:{ok:true,arrayBuffer:async()=>bytes},initGpu:()=>null,PhysicalPlateModel,requestAnimationFrame(){},setInterval:()=>1,clearInterval(){},VirtualPlate:{material:{gravity:9.8}},performance:{now:()=>0}};
+let now=100;
+const sandbox={Option,document:{getElementById:element,createElement:()=>element('offscreen')},window:{AudioContext},navigator:{mediaDevices},URL:{createObjectURL:()=> 'blob:test',revokeObjectURL(){}},fetch:async()=>failed?{ok:false}:{ok:true,arrayBuffer:async()=>bytes},initGpu:()=>null,PhysicalPlateModel,requestAnimationFrame(){},setInterval:()=>1,clearInterval(){},VirtualPlate:{material:{gravity:9.8}},performance:{now:()=>now}};
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync('app.js','utf8'),sandbox);
 const run=js=>vm.runInContext(js,sandbox),flush=()=>new Promise(resolve=>setImmediate(resolve));
@@ -43,12 +44,30 @@ const run=js=>vm.runInContext(js,sandbox),flush=()=>new Promise(resolve=>setImme
  let stopped=false;const track={stop(){stopped=true;}};
  resolveCapture({getTracks:()=>[track],getAudioTracks:()=>[track]});
  await pending;assert.equal(stopped,true);assert.equal(run('srcNode'),null);assert.match(element('st').textContent,/Audio stopped/);
+ // A captured track may exist but never deliver non-zero samples.
+ const sharedTrack={readyState:'live',muted:false,addEventListener(){},stop(){this.readyState='ended';}};
+ sandbox.MediaStream=class{constructor(tracks){assert.equal(tracks[0],sharedTrack);}};
+ mediaDevices.getDisplayMedia=async options=>{
+  assert.equal(options.video,true);assert.equal(options.audio,true);
+  return {getAudioTracks:()=>[sharedTrack],getTracks:()=>[sharedTrack]};
+ };
+ await element('bTab').onclick();
+ assert.match(element('st').textContent,/Checking shared tab/);
+ now+=2500;run('observeCapture({rms:0});updateCaptureStatus()');
+ assert.match(element('st').textContent,/receiving silence/);
+ now+=50;run('observeCapture({rms:0.2});updateCaptureStatus()');
+ assert.match(element('st').textContent,/Receiving shared tab/);
+ sharedTrack.muted=true;run('updateCaptureStatus()');
+ assert.match(element('st').textContent,/muted/);
+ element('bStop').onclick();assert.equal(sharedTrack.readyState,'ended');
  let inputConstraints;let inputStopped=false;
  const monitorTrack={label:'Monitor of test output',getSettings:()=>({deviceId:'test-monitor'}),addEventListener(){},stop(){inputStopped=true;}};
  mediaDevices.getUserMedia=async constraints=>{inputConstraints=constraints;return {getTracks:()=>[monitorTrack],getAudioTracks:()=>[monitorTrack]};};
  await element('bConnectInput').onclick();
  assert.equal(inputConstraints.audio.deviceId.exact,'test-monitor');assert.equal(run('outGain.gain.value'),0);
- assert.match(element('st').textContent,/Measuring Monitor of test output/);
+ assert.match(element('st').textContent,/Checking Monitor of test output/);
+ run('observeCapture({rms:0.2});updateCaptureStatus()');
+ assert.match(element('st').textContent,/Receiving Monitor of test output/);
  element('bStop').onclick();assert.equal(inputStopped,true);
  element('fi').files=[{name:'bad.wav'}];await element('fi').onchange();
  assert.match(element('st').textContent,/Audio file: deliberately invalid file/);

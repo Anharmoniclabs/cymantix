@@ -34,3 +34,18 @@ jobs:
           path: |
             /tmp/cymantix-lab-*.png
             /tmp/cymantix-field-*.png
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save playwright@1.61.1
+      - run: npx playwright install --with-deps chromium firefox
+      - run: sudo apt-get install -y pulseaudio pulseaudio-utils xvfb xauth
+      - name: Check real Firefox speaker monitor and Chromium tab sharing
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 > /tmp/cymantix-audio.log 2>&1 &
+          xvfb-run -a bash tools/check-linux-monitor.sh --browser

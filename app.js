@@ -112,20 +112,64 @@ function ensureCtx(){
  const AudioContextClass=window.AudioContext||window.webkitAudioContext;
  if(!AudioContextClass)throw Error('This browser does not support Web Audio. Try a current browser.');
  ctx=new AudioContextClass();analyser=ctx.createAnalyser();analyser.fftSize=4096;outGain=ctx.createGain();analyser.connect(outGain);outGain.connect(ctx.destination);
- physicalModel=new PhysicalPlateModel(ctx,analyser,r=>{plate.pendingReport=r;},message=>{plate.solverFailed=true;plate.level=0;setStatus(message);});physicalModel.configure(plate.set);
+ physicalModel=new PhysicalPlateModel(ctx,analyser,r=>{plate.pendingReport=r;observeCapture(r);},message=>{plate.solverFailed=true;plate.level=0;setStatus(message);});physicalModel.configure(plate.set);
  return ctx.resume();
 }
-function mark(id){for(const b of ['bTab','bFile','bMic','bSystem','bDemo','bTone'])$(b).classList.toggle('go',b===id);}
-function useSource(node,audible,stop){if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=node;stopSrc=stop||null;physicalModel?.configure(plate.set);plate.pendingReport=null;plate.level=0;node.connect(analyser);outGain.gain.value=audible?1:0;}
-function stopAudio(){++sourceRequest;if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=null;stopSrc=null;mark(null);setStatus('Audio stopped. The plate is ringing down.');}
+function mark(id){for(const b of ['bTab','bFile','bMic','bSystem','bLinux','bDemo','bTone'])$(b).classList.toggle('go',b===id);}
+let captureWatch=null;
+function watchCapture(kind,label,track){
+ captureWatch={kind,label,track,state:'waiting',lastSound:performance.now(),lastBlock:0};
+ setStatus('Checking '+label+' for sound…');
+}
+function observeCapture(report){
+ if(!captureWatch)return;
+ captureWatch.lastBlock=performance.now();
+ if(report.rms>1e-7)captureWatch.lastSound=captureWatch.lastBlock;
+ if(report.rms>1e-7)captureWatch.heard=true;
+}
+function updateCaptureStatus(){
+ const capture=captureWatch;
+ if(!capture||plate.solverFailed)return;
+ const now=performance.now(),silent=now-capture.lastSound>2200;
+ const state=ctx.state==='suspended'?'suspended':capture.track?.muted?'muted':
+  silent&&(!capture.lastBlock||now-capture.lastBlock>2200)?'stalled':
+  silent?'silent':capture.heard?'live':'waiting';
+ if(state===capture.state)return;
+ capture.state=state;
+ if(state==='live'){
+  setStatus('Receiving '+capture.label+'. Playback stays at the source.');
+  return;
+ }
+ if(state==='suspended'){setStatus('Audio is suspended. Click the source again to resume.');return;}
+ if(state==='stalled'){setStatus('Audio processing has stalled. Stop audio and reconnect the source.');return;}
+ if(state==='waiting')return;
+ const what=state==='muted'?'The browser muted this track.':'Connected, but receiving silence.';
+ if(capture.kind==='tab'){
+  offerSystemInput(what+' Play the shared tab and check that tab audio is enabled.');
+ }else if(capture.kind==='linux'){
+  setStatus(what+' Play YouTube on your default output. Reconnect if you changed speakers.');
+ }else setStatus(what+' Check the selected input and playback volume.');
+}
+function useSource(node,audible,stop){
+ captureWatch=null;
+ if(stopSrc)stopSrc();
+ if(srcNode)srcNode.disconnect();
+ srcNode=node;stopSrc=stop||null;
+ physicalModel?.configure(plate.set);
+ plate.pendingReport=null;plate.lastReport=null;plate.lastField=null;plate.level=0;
+ outGain.gain.value=audible?1:0;node.connect(analyser);
+}
+function stopAudio(){++sourceRequest;captureWatch=null;if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=null;stopSrc=null;mark(null);setStatus('Audio stopped. The plate is ringing down.');}
+const localLinux=document.documentElement?.dataset?.linuxAudio==='1';
 const stopTracks=stream=>stream.getTracks().forEach(t=>t.stop());
 const captureAudioConstraints={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
 const isLoopbackLabel=label=>/monitor of|loopback|stereo mix|what u hear|blackhole|cable output|system audio|\.monitor\b/i.test(label);
 async function refreshInputs(preferLoopback=false){
- const select=$('inputDevice'),previous=select.value;
- select.replaceChildren(new Option('Default input (route with system mixer if needed)',''));
+ const select=$('inputDevice');
  try{
   const devices=await navigator.mediaDevices?.enumerateDevices?.()||[];
+  const previous=select.value;
+  select.replaceChildren(new Option('Default input (route with system mixer if needed)',''));
   for(const device of devices.filter(d=>d.kind==='audioinput'&&d.deviceId&&d.deviceId!=='default')){
    select.add(new Option(device.label||'Audio input '+select.options.length,device.deviceId));
   }
@@ -141,23 +185,42 @@ function showSystemInput(){
  refreshInputs(true).catch(()=>{});
 }
 function offerSystemInput(message){
- showSystemInput();setStatus(message+' For Firefox/Linux, connect a system monitor input below.');
+ showSystemInput();
+ const hint=localLinux?' Click Listen to Linux output.':' On Linux, use the player below.';
+ setStatus(message+hint);
 }
 async function startTab(){
  const request=++sourceRequest;let stream;
  try{
   if(!navigator.mediaDevices?.getDisplayMedia){offerSystemInput('Direct tab sharing is unavailable.');return;}
+  // The original player used this simple request. Keep user activation intact.
   const resumed=ensureCtx();resumed.catch(()=>{});
-  // Start the chooser synchronously while the user activation is still present.
-  const captured=navigator.mediaDevices.getDisplayMedia({video:true,audio:{...captureAudioConstraints,suppressLocalAudioPlayback:false},preferCurrentTab:false,selfBrowserSurface:'exclude',surfaceSwitching:'include',systemAudio:'include'});
-  try{stream=await captured;}catch(error){await resumed.catch(()=>{});throw error;}
+  setStatus('Choose a playing browser tab and include its audio.');
+  stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true});
+  if(request!==sourceRequest){stopTracks(stream);return;}
+  const track=stream.getAudioTracks().find(t=>t.readyState!=='ended');
+  if(!track){
+   stopTracks(stream);
+   offerSystemInput('No audio track was shared. Your browser or OS supplied video only. In Chrome, choose the YouTube tab and enable tab audio.');
+   return;
+  }
   await resumed;
   if(request!==sourceRequest){stopTracks(stream);return;}
-  if(!stream.getAudioTracks().length){stopTracks(stream);offerSystemInput('No audio track was shared. In Chromium, select a playing browser tab and enable Share tab audio. If your browser or OS does not offer tab audio, use the input route.');return;}
-  const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stopTracks(stream));mark('bTab');
-  for(const track of stream.getTracks())track.addEventListener('ended',()=>{if(srcNode===source)stopAudio();},{once:true});
-  setStatus('Measuring shared tab audio. Playback remains in its original tab.');
- }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)offerSystemInput('Tab capture: '+error.message);}
+  if(track.readyState==='ended')throw Error('The shared audio track ended before it could start.');
+  // Keep the capture session alive, but connect only the selected audio track.
+  const source=ctx.createMediaStreamSource(new MediaStream([track]));
+  useSource(source,false,()=>stopTracks(stream));mark('bTab');
+  for(const t of stream.getTracks())t.addEventListener('ended',()=>{
+   if(srcNode===source)stopAudio();
+  },{once:true});
+  watchCapture('tab','shared tab audio',track);
+ }catch(error){
+  if(stream)stopTracks(stream);
+  if(request===sourceRequest){
+   if(error.name==='NotAllowedError'||error.name==='AbortError')setStatus('Sharing was canceled or permission was denied.');
+   else offerSystemInput('Tab capture failed. '+error.message);
+  }
+ }
 }
 async function startInput(system=false){
  const request=++sourceRequest;let stream;
@@ -175,7 +238,7 @@ async function startInput(system=false){
   if(system){
    const label=track.label||'Default audio input';
    $('inputHint').textContent=isLoopbackLabel(label)?'Monitor input detected. Keep the original YouTube tab playing.':'Input connected. To capture YouTube instead of a microphone, choose a monitor device above or switch this recording stream to Monitor of your output in the Linux sound mixer.';
-   setStatus('Measuring '+label+'. Input monitoring is muted to prevent feedback.');
+   watchCapture('input',label,track);
    await refreshInputs(false);
    if(request===sourceRequest&&track.getSettings?.().deviceId&&Array.from($('inputDevice').options).some(o=>o.value===track.getSettings().deviceId))$('inputDevice').value=track.getSettings().deviceId;
   }else setStatus('Microphone input. Digital levels include the microphone and device gain.');
@@ -206,7 +269,7 @@ async function loadModes(shape){
  if(shape==='circle')return loadFreeCircle(FG);
  const response=await fetch('data/modes_square.bin');if(!response.ok)throw Error('Square model unavailable');const data=await response.arrayBuffer(),dv=new DataView(data),n=dv.getUint32(0,true);if(dv.getUint32(4,true)!==FG)throw Error('Mode grid mismatch');const q=new Int16Array(data,8+6*n),W=Float32Array.from(q,x=>x/32767);return {f:new Float32Array(data,8,n),la:new Uint8Array(data,8+4*n,n),lb:new Uint8Array(data,8+5*n,n),W,physical:true,boundary:'free'};
 }
-const modeSets={},sourceButtons=['bTab','bMic','bSystem','bConnectInput','bFile','bDemo','bTone'];
+const modeSets={},sourceButtons=['bLinux','bTab','bMic','bSystem','bConnectInput','bFile','bDemo','bTone'];
 function updateEngineBadge(){if(modelReady)$('engineBadge').textContent=(plate.gpu?'GPU · 65,536 grains':'CPU · 8,192 grains')+' · '+plate.mf.length+' modes';}
 async function useShape(shape){
  try{
@@ -218,7 +281,7 @@ async function useShape(shape){
   $('bShape').textContent=shape==='square'?'Circle':'Square';updateEngineBadge();
   $('plateInfo').textContent='210.24 mm '+(shape==='square'?'square':'diameter')+' · 1 mm steel · free edges';
   for(const id of sourceButtons)$(id).disabled=false;
-  if(firstLoad)setStatus('Choose an audio source or run the resonance sweep.');
+  if(firstLoad)setStatus(localLinux?'Play YouTube, then click Listen to Linux output.':'Play audio in another tab, then share it with sound enabled.');
  }catch(error){
   if(!modelReady){$('engineBadge').textContent='Plate load failed';$('bShape').textContent='Retry plate';}
   setStatus('Plate model: '+error.message+(modelReady?'':' · Select Retry plate to try again.'));
@@ -227,10 +290,11 @@ async function useShape(shape){
 $('bShape').onclick=()=>useShape(!modelReady?'square':plate.shape==='square'?'circle':'square');
 let displayedSignal=null;
 function readout(){
+ updateCaptureStatus();
  const a=physicalModel?.analysis,r=plate.lastReport,f=plate.lastField;if(r){$('inputDb').textContent=r.rms>1e-10?plate.db.toFixed(1):'−∞';$('modeHz').textContent=plate.freq?plate.freq.toFixed(1):'—';}
  if(f){$('plateRms').textContent=f.rms.toFixed(2);$('levelMeter').style.width=100*plate.level+'%';const age=Math.max(0,(physicalModel.endSample-f.endSample)/ctx.sampleRate);$('responseStatus').textContent=(age>.5?'Field processing delayed':plate.level>0?'Grains mobilized':'Below modeled hopping threshold')+' · field '+Math.round(age*1000)+' ms behind audio';$('precision').textContent=`${plate.mf.length} modes integrated at ${ctx.sampleRate.toLocaleString()} samples/s. Full modal covariance; ${f.rank} spatial factors retain ${(100*f.coverage).toFixed(3)}% of covariance trace. Residual diagonal energy included. Field computation ${f.computeMs.toFixed(1)} ms.`;}
  if(!a||a===displayedSignal)return;displayedSignal=a;
- $('signalStatus').textContent=`${a.rate.toLocaleString()} Hz · ${a.sampleCount} samples · ${(1000*a.windowSeconds).toFixed(1)} ms`;
+ $('signalStatus').textContent=a.rms<=1e-8?'No audio signal':`${a.rate.toLocaleString()} Hz · ${a.sampleCount} samples · ${(1000*a.windowSeconds).toFixed(1)} ms`;
  $('peakHz').textContent=a.rms>1e-8?a.fft.frequencyHz.toFixed(1):'—';for(const key of ['fft','dct','nudft','cqt'])$(key+'Value').textContent=a.rms>1e-8?a[key].frequencyHz.toFixed(1)+' Hz':'—';$('rftValue').textContent=a.rft?'610 coefficients':a.rftState;
  $('checks').textContent=`FFT/DCT relative energy errors: ${a.fftEnergyError.toExponential(1)} / ${a.dctEnergyError.toExponential(1)}. Inverse FFT maximum error ${a.reconstructionError.toExponential(1)}. RFT ${a.rft?'energy error '+a.rft.energyError.toExponential(1):a.rftState}. Frequency bin spacing ${(a.rate/a.sampleCount).toFixed(2)} Hz. Constant-Q windows are limited by the snapshot length.`;
  const c=$('signalCanvas'),p=c.getContext('2d'),w=c.width,h=c.height;p.fillStyle='#101821';p.fillRect(0,0,w,h);p.strokeStyle='#293743';p.lineWidth=1;for(const y of [54,100,175]){p.beginPath();p.moveTo(0,y);p.lineTo(w,y);p.stroke();}p.strokeStyle='#e8c58b';p.beginPath();for(let i=0;i<a.waveform.length;i++){const x=i*w/(a.waveform.length-1),y=54-a.waveform[i]*40;i?p.lineTo(x,y):p.moveTo(x,y);}p.stroke();p.strokeStyle='#7ed7d2';p.beginPath();for(let x=0;x<w;x++){const freq=20*((a.rate/2)/20)**(x/(w-1)),bin=Math.min(a.spectrum.length-1,Math.round(freq*a.sampleCount/a.rate)),db=20*Math.log10(a.spectrum[bin]+1e-12),y=180-clamp((db+100)/100,0,1)*75;x?p.lineTo(x,y):p.moveTo(x,y);}p.stroke();p.fillStyle='#8e9fab';p.font='11px system-ui';p.fillText('Waveform · full scale ±1',4,13);p.fillText('Spectrum · −100 to 0 dBFS',4,95);for(const [x,text]of [[4,'20 Hz'],[w*.33,'200 Hz'],[w*.66,'2 kHz'],[w-55,(a.rate/2000).toFixed(1)+' kHz']])p.fillText(text,x,201);
