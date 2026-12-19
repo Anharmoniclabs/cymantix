@@ -30,8 +30,10 @@
    deadline=setTimeout(()=>controller.abort(),10000);
    const response=await fetch('speaker.pcm',{
     method:'POST',headers:{'X-Cymantix-Audio':'start'},
-    signal:controller.signal,cache:'no-store',mode:'same-origin'
+    // Preserve the same-origin POST header even on browsers with strict referrer defaults.
+    signal:controller.signal,cache:'no-store',redirect:'error',referrerPolicy:'same-origin'
    });
+   if(response.status===403)throw Error('Only the original local player can start capture. Reopen the link printed in the terminal.');
    if(response.status===409)throw Error('Another player is already listening. Stop it first.');
    if(!response.ok||!response.body)throw Error('Could not open the default speaker monitor. Check the launcher terminal.');
    reader=response.body.getReader();

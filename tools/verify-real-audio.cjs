@@ -38,6 +38,7 @@ async function run(engine,url){
   await music.waitForFunction(()=>document.querySelector('audio').currentTime>.1);
   page=await context.newPage();
   page.on('pageerror',error=>errors.push(error.message));
+  page.on('response',r=>{if(r.url().endsWith('/speaker.pcm'))console.log('Monitor HTTP status',r.status());});
   page.on('console',e=>{if(e.type()==='error')console.log('Console',e.text().slice(0,350));});
   await page.goto(url+'?cpu');
   await page.waitForFunction(()=>modelReady);
