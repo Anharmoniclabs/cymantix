@@ -12,7 +12,7 @@ function initGpu() {
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, preserveDrawingBuffer: true });
     if (!gl || !gl.getExtension("EXT_color_buffer_float")) return null;
     canvas.addEventListener('webglcontextlost', event => {
-      event.preventDefault(); plate.gpu = null; plate.reset();
+      event.preventDefault(); plate.gpu = null; plate.reset(); updateEngineBadge();
       setStatus('Graphics context lost. Continuing with CPU sand.');
     });
     const prog = (vs, fs) => {

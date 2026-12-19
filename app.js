@@ -3,7 +3,7 @@ const GRID=1280,GRAINS=8192,FG=160,clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const randn=()=> (Math.random()+Math.random()+Math.random()-1.5)*2;
 const $=id=>document.getElementById(id),setStatus=text=>$('st').textContent=text;
 let ctx=null,analyser=null,outGain=null,srcNode=null,stopSrc=null,physicalModel=null,mediaNode=null;
-let view='sand',modelReady=false;
+let view='sand',modelReady=false,sourceRequest=0;
 class Plate{
  constructor(){this.shape='square';this.p=new Float32Array(GRAINS*2);this.E=new Float32Array(FG*FG);this.EX=this.E.slice();this.EY=this.E.slice();this.level=0;this.hit=0;this.tuned=false;this.solverFailed=false;this.reset();}
  reset(){this.mass=1;this.falling=false;this.tuned=false;this.gpuReset=true;for(let i=0;i<GRAINS;i++){let x,y;do{x=Math.random();y=Math.random();}while(this.shape==='circle'&&(x-.5)**2+(y-.5)**2>.2401);this.p[2*i]=x;this.p[2*i+1]=y;}}
@@ -94,7 +94,7 @@ class Plate{
 
 const plate=new Plate();plate.gpu=initGpu();
 const cv=$('cv'),g=cv.getContext('2d',{alpha:false,willReadFrequently:!plate.gpu}),off=document.createElement('canvas');off.width=off.height=GRID;const og=off.getContext('2d',{alpha:false,willReadFrequently:true});const sandPixels=og.createImageData(GRID,GRID),sandWords=new Uint32Array(sandPixels.data.buffer);
-const fieldCanvas=document.createElement('canvas');fieldCanvas.width=fieldCanvas.height=FG;const fg=fieldCanvas.getContext('2d');let paintedField=null;
+const fieldCanvas=document.createElement('canvas');fieldCanvas.width=fieldCanvas.height=FG;const fg=fieldCanvas.getContext('2d');let paintedField=undefined;
 function draw(){
  if(view==='field'){
   if(paintedField!==plate.lastField){paintedField=plate.lastField;const im=fg.createImageData(FG,FG);for(let k=0;k<plate.E.length;k++){const a=Math.sqrt(plate.E[k]),t=clamp(a,0,1);im.data[4*k]=18+226*t*t;im.data[4*k+1]=28+191*t;im.data[4*k+2]=39+121*t;im.data[4*k+3]=255;}fg.putImageData(im,0,0);}
@@ -107,19 +107,65 @@ function draw(){
  g.strokeStyle='#7ed7d280';g.lineWidth=1;g.beginPath();g.arc(GRID*.37,GRID*.31,4,0,Math.PI*2);g.stroke();
 }
 function ensureCtx(){
- if(ctx){ctx.resume();return;}
- ctx=new (window.AudioContext||window.webkitAudioContext)();analyser=ctx.createAnalyser();analyser.fftSize=4096;outGain=ctx.createGain();analyser.connect(outGain);outGain.connect(ctx.destination);
+ if(!modelReady)throw Error('Wait for the numerical plate to load.');
+ if(ctx)return ctx.resume();
+ const AudioContextClass=window.AudioContext||window.webkitAudioContext;
+ if(!AudioContextClass)throw Error('This browser does not support Web Audio. Try a current browser.');
+ ctx=new AudioContextClass();analyser=ctx.createAnalyser();analyser.fftSize=4096;outGain=ctx.createGain();analyser.connect(outGain);outGain.connect(ctx.destination);
  physicalModel=new PhysicalPlateModel(ctx,analyser,r=>{plate.pendingReport=r;},message=>{plate.solverFailed=true;plate.level=0;setStatus(message);});physicalModel.configure(plate.set);
+ return ctx.resume();
 }
 function mark(id){for(const b of ['bTab','bFile','bMic','bDemo','bTone'])$(b).classList.toggle('go',b===id);}
 function useSource(node,audible,stop){if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=node;stopSrc=stop||null;physicalModel?.configure(plate.set);plate.pendingReport=null;plate.level=0;node.connect(analyser);outGain.gain.value=audible?1:0;}
-function stopAudio(){if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=null;stopSrc=null;mark(null);setStatus('Audio stopped. The plate is ringing down.');}
-async function startTab(){try{ensureCtx();const stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});if(!stream.getAudioTracks().length){stream.getTracks().forEach(t=>t.stop());setStatus('No audio shared. Select a tab and enable “Share tab audio”.');return;}const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stream.getTracks().forEach(t=>t.stop()));mark('bTab');stream.getAudioTracks()[0].addEventListener('ended',()=>{if(srcNode===source)stopAudio();});setStatus('Measuring shared tab audio. Playback remains in its original tab.');}catch(e){setStatus('Tab capture: '+e.message);}}
-async function startMic(){try{ensureCtx();const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stream.getTracks().forEach(t=>t.stop()));stream.getAudioTracks()[0].addEventListener('ended',()=>{if(srcNode===source)stopAudio();});mark('bMic');setStatus('Microphone input. Digital levels include the microphone and device gain.');}catch(e){setStatus('Microphone: '+e.message);}}
-function tone(frequency,demo=false){ensureCtx();const oscillator=ctx.createOscillator(),gain=ctx.createGain();gain.gain.value=.2;oscillator.connect(gain);oscillator.frequency.value=frequency;oscillator.start();let timer=null;useSource(gain,true,()=>{if(timer)clearInterval(timer);oscillator.stop();});mark(demo?'bDemo':'bTone');if(demo){let i=0;const resonances=plate.mf.filter(f=>f>100&&f<1500);timer=setInterval(()=>{const f=resonances[(++i*3)%resonances.length];oscillator.frequency.setTargetAtTime(f,ctx.currentTime,.06);setStatus('Resonance sweep: '+f.toFixed(1)+' Hz. This is generated test audio.');},7000);}setStatus((demo?'Resonance sweep: ':'Sine input: ')+frequency.toFixed(1)+' Hz · −17 dBFS RMS.');return oscillator;}
+function stopAudio(){++sourceRequest;if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=null;stopSrc=null;mark(null);setStatus('Audio stopped. The plate is ringing down.');}
+const stopTracks=stream=>stream.getTracks().forEach(t=>t.stop());
+async function startTab(){
+ const request=++sourceRequest;let stream;
+ try{
+  if(!navigator.mediaDevices?.getDisplayMedia)throw Error('Tab sharing is unavailable in this browser. Use an audio file, microphone, or a browser that supports sharing tab audio.');
+  const resumed=ensureCtx();resumed.catch(()=>{});
+  // Start the chooser synchronously while the user activation is still present.
+  const captured=navigator.mediaDevices.getDisplayMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  try{stream=await captured;}catch(error){await resumed.catch(()=>{});throw error;}
+  await resumed;
+  if(request!==sourceRequest){stopTracks(stream);return;}
+  if(!stream.getAudioTracks().length){stopTracks(stream);setStatus('No audio track was shared. Select a playing browser tab and enable Share tab audio. If your browser or OS does not offer audio sharing, use an audio file or microphone (system monitor input if available).');return;}
+  const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stopTracks(stream));mark('bTab');
+  for(const track of stream.getTracks())track.addEventListener('ended',()=>{if(srcNode===source)stopAudio();},{once:true});
+  setStatus('Measuring shared tab audio. Playback remains in its original tab.');
+ }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)setStatus('Tab capture: '+error.message);}
+}
+async function startMic(){
+ const request=++sourceRequest;let stream;
+ try{
+  if(!navigator.mediaDevices?.getUserMedia)throw Error('Microphone capture is unavailable. Use HTTPS or localhost and a supported browser.');
+  const resumed=ensureCtx();resumed.catch(()=>{});
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});}catch(error){await resumed.catch(()=>{});throw error;}
+  await resumed;
+  if(request!==sourceRequest){stopTracks(stream);return;}
+  const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stopTracks(stream));mark('bMic');
+  stream.getAudioTracks()[0].addEventListener('ended',()=>{if(srcNode===source)stopAudio();},{once:true});
+  setStatus('Microphone input. Digital levels include the microphone and device gain.');
+ }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)setStatus('Microphone: '+error.message);}
+}
+async function tone(frequency,demo=false){const request=++sourceRequest;try{await ensureCtx();if(request!==sourceRequest)return;const oscillator=ctx.createOscillator(),gain=ctx.createGain();gain.gain.value=.2;oscillator.connect(gain);oscillator.frequency.value=frequency;oscillator.start();let timer=null;useSource(gain,true,()=>{if(timer)clearInterval(timer);oscillator.stop();});mark(demo?'bDemo':'bTone');if(demo){let i=0;const resonances=plate.mf.filter(f=>f>100&&f<1500);timer=setInterval(()=>{const f=resonances[(++i*3)%resonances.length];oscillator.frequency.setTargetAtTime(f,ctx.currentTime,.06);setStatus('Resonance sweep: '+f.toFixed(1)+' Hz. This is generated test audio.');},7000);}setStatus((demo?'Resonance sweep: ':'Sine input: ')+frequency.toFixed(1)+' Hz · −17 dBFS RMS.');return oscillator;}catch(error){if(request===sourceRequest)setStatus('Tone: '+error.message);}}
 $('bTab').onclick=startTab;$('bMic').onclick=startMic;$('bStop').onclick=stopAudio;$('bFile').onclick=()=> $('fi').click();
 $('au').onended=()=>{if(srcNode===mediaNode)stopAudio();};
-let objectURL=null;$('fi').onchange=async()=>{const file=$('fi').files[0];if(!file)return;ensureCtx();const audio=$('au');if(objectURL)URL.revokeObjectURL(objectURL);objectURL=URL.createObjectURL(file);audio.src=objectURL;audio.style.display='block';mediaNode=mediaNode||ctx.createMediaElementSource(audio);useSource(mediaNode,true,()=>audio.pause());await audio.play();mark('bFile');setStatus('Measuring '+file.name);};
+let objectURL=null;
+$('fi').onchange=async()=>{
+ const file=$('fi').files[0];$('fi').value='';if(!file)return;
+ const request=++sourceRequest;
+ try{
+  await ensureCtx();if(request!==sourceRequest)return;
+  const audio=$('au');audio.pause();if(objectURL)URL.revokeObjectURL(objectURL);
+  objectURL=URL.createObjectURL(file);audio.src=objectURL;audio.style.display='block';
+  mediaNode=mediaNode||ctx.createMediaElementSource(audio);
+  useSource(mediaNode,true,()=>audio.pause());
+  try{await audio.play();}catch(error){if(request!==sourceRequest)return;if(srcNode===mediaNode)stopAudio();setStatus('Audio file: '+error.message);return;}
+  if(request!==sourceRequest)return;
+  mark('bFile');setStatus('Measuring '+file.name);
+ }catch(error){if(request===sourceRequest)setStatus('Audio file: '+error.message);}
+};
 $('bDemo').onclick=()=>tone(plate.mf.find(f=>f>400),true);$('bTone').onclick=()=>{const f=Number($('testHz').value);if(Number.isFinite(f)&&f>=20&&f<=20000)tone(f);else setStatus('Enter a frequency from 20 to 20,000 Hz.');};
 $('bShake').onclick=()=>plate.reset();
 for(const [id,value]of [['bSand','sand'],['bField','field']])$(id).onclick=()=>{view=value;$('bSand').classList.toggle('on',value==='sand');$('bField').classList.toggle('on',value==='field');$('viewCaption').textContent=value==='sand'?'Individual grains responding to the computed field. Approximate transport; no pattern presets.':'Time-averaged acceleration: dark = quieter, light = stronger vibration. Display brightness is normalized; the RMS readout keeps physical units.';};
@@ -127,18 +173,35 @@ async function loadModes(shape){
  if(shape==='circle')return loadFreeCircle(FG);
  const response=await fetch('data/modes_square.bin');if(!response.ok)throw Error('Square model unavailable');const data=await response.arrayBuffer(),dv=new DataView(data),n=dv.getUint32(0,true);if(dv.getUint32(4,true)!==FG)throw Error('Mode grid mismatch');const q=new Int16Array(data,8+6*n),W=Float32Array.from(q,x=>x/32767);return {f:new Float32Array(data,8,n),la:new Uint8Array(data,8+4*n,n),lb:new Uint8Array(data,8+5*n,n),W,physical:true,boundary:'free'};
 }
-const modeSets={};async function useShape(shape){try{$('bShape').disabled=true;const set=modeSets[shape]||(modeSets[shape]=await loadModes(shape));plate.setModes(set,shape);modelReady=true;paintedField=null;$('bShape').textContent=shape==='square'?'Circle':'Square';$('engineBadge').textContent=(plate.gpu?'GPU · 65,536 grains':'CPU · 8,192 grains')+' · '+set.f.length+' modes';$('plateInfo').textContent='210.24 mm '+(shape==='square'?'square':'diameter')+' · 1 mm steel · free edges';}catch(e){setStatus(e.message);}finally{$('bShape').disabled=false;}}
-$('bShape').onclick=()=>useShape(plate.shape==='square'?'circle':'square');
+const modeSets={},sourceButtons=['bTab','bMic','bFile','bDemo','bTone'];
+function updateEngineBadge(){if(modelReady)$('engineBadge').textContent=(plate.gpu?'GPU · 65,536 grains':'CPU · 8,192 grains')+' · '+plate.mf.length+' modes';}
+async function useShape(shape){
+ try{
+  $('bShape').disabled=true;
+  if(!modelReady)$('engineBadge').textContent='Loading numerical plate';
+  const set=modeSets[shape]||(modeSets[shape]=await loadModes(shape));
+  const firstLoad=!modelReady;
+  plate.setModes(set,shape);modelReady=true;paintedField=undefined;
+  $('bShape').textContent=shape==='square'?'Circle':'Square';updateEngineBadge();
+  $('plateInfo').textContent='210.24 mm '+(shape==='square'?'square':'diameter')+' · 1 mm steel · free edges';
+  for(const id of sourceButtons)$(id).disabled=false;
+  if(firstLoad)setStatus('Choose an audio source or run the resonance sweep.');
+ }catch(error){
+  if(!modelReady){$('engineBadge').textContent='Plate load failed';$('bShape').textContent='Retry plate';}
+  setStatus('Plate model: '+error.message+(modelReady?'':' · Select Retry plate to try again.'));
+ }finally{$('bShape').disabled=false;}
+}
+$('bShape').onclick=()=>useShape(!modelReady?'square':plate.shape==='square'?'circle':'square');
 let displayedSignal=null;
 function readout(){
  const a=physicalModel?.analysis,r=plate.lastReport,f=plate.lastField;if(r){$('inputDb').textContent=r.rms>1e-10?plate.db.toFixed(1):'−∞';$('modeHz').textContent=plate.freq?plate.freq.toFixed(1):'—';}
  if(f){$('plateRms').textContent=f.rms.toFixed(2);$('levelMeter').style.width=100*plate.level+'%';const age=Math.max(0,(physicalModel.endSample-f.endSample)/ctx.sampleRate);$('responseStatus').textContent=(age>.5?'Field processing delayed':plate.level>0?'Grains mobilized':'Below modeled hopping threshold')+' · field '+Math.round(age*1000)+' ms behind audio';$('precision').textContent=`${plate.mf.length} modes integrated at ${ctx.sampleRate.toLocaleString()} samples/s. Full modal covariance; ${f.rank} spatial factors retain ${(100*f.coverage).toFixed(3)}% of covariance trace. Residual diagonal energy included. Field computation ${f.computeMs.toFixed(1)} ms.`;}
  if(!a||a===displayedSignal)return;displayedSignal=a;
  $('signalStatus').textContent=`${a.rate.toLocaleString()} Hz · ${a.sampleCount} samples · ${(1000*a.windowSeconds).toFixed(1)} ms`;
- $('peakHz').textContent=a.rms>1e-8?a.fft.frequencyHz.toFixed(1):'—';for(const key of ['fft','dct','nudft','cqt'])$(key+'Value').textContent=a[key].frequencyHz.toFixed(1)+' Hz';$('rftValue').textContent=a.rft?'610 coefficients':a.rftState;
+ $('peakHz').textContent=a.rms>1e-8?a.fft.frequencyHz.toFixed(1):'—';for(const key of ['fft','dct','nudft','cqt'])$(key+'Value').textContent=a.rms>1e-8?a[key].frequencyHz.toFixed(1)+' Hz':'—';$('rftValue').textContent=a.rft?'610 coefficients':a.rftState;
  $('checks').textContent=`FFT/DCT relative energy errors: ${a.fftEnergyError.toExponential(1)} / ${a.dctEnergyError.toExponential(1)}. Inverse FFT maximum error ${a.reconstructionError.toExponential(1)}. RFT ${a.rft?'energy error '+a.rft.energyError.toExponential(1):a.rftState}. Frequency bin spacing ${(a.rate/a.sampleCount).toFixed(2)} Hz. Constant-Q windows are limited by the snapshot length.`;
  const c=$('signalCanvas'),p=c.getContext('2d'),w=c.width,h=c.height;p.fillStyle='#101821';p.fillRect(0,0,w,h);p.strokeStyle='#293743';p.lineWidth=1;for(const y of [54,100,175]){p.beginPath();p.moveTo(0,y);p.lineTo(w,y);p.stroke();}p.strokeStyle='#e8c58b';p.beginPath();for(let i=0;i<a.waveform.length;i++){const x=i*w/(a.waveform.length-1),y=54-a.waveform[i]*40;i?p.lineTo(x,y):p.moveTo(x,y);}p.stroke();p.strokeStyle='#7ed7d2';p.beginPath();for(let x=0;x<w;x++){const freq=20*((a.rate/2)/20)**(x/(w-1)),bin=Math.min(a.spectrum.length-1,Math.round(freq*a.sampleCount/a.rate)),db=20*Math.log10(a.spectrum[bin]+1e-12),y=180-clamp((db+100)/100,0,1)*75;x?p.lineTo(x,y):p.moveTo(x,y);}p.stroke();p.fillStyle='#8e9fab';p.font='11px system-ui';p.fillText('Waveform · full scale ±1',4,13);p.fillText('Spectrum · −100 to 0 dBFS',4,95);for(const [x,text]of [[4,'20 Hz'],[w*.33,'200 Hz'],[w*.66,'2 kHz'],[w-55,(a.rate/2000).toFixed(1)+' kHz']])p.fillText(text,x,201);
 }
 let last=0,clock=0,lastReadout=0,lastFrameMs=0,frameInterval=0;function loop(t){requestAnimationFrame(loop);if(t-last<(plate.gpu?15:32))return;const frameStart=performance.now();frameInterval=t-last;const dt=Math.min(.05,(t-last)/1000);last=t;if(!modelReady)return;plate.update();if(plate.gpu){clock+=dt;while(clock>=1/60){plate.step();clock-=1/60;}}else{plate.step();}draw();if(t-lastReadout>=100){readout();lastReadout=t;}lastFrameMs=performance.now()-frameStart;}
-for(const id of ['bTab','bMic','bFile','bDemo','bTone'])$(id).disabled=true;
-useShape('square').then(()=>{if(modelReady)for(const id of ['bTab','bMic','bFile','bDemo','bTone'])$(id).disabled=false;});requestAnimationFrame(loop);
+for(const id of sourceButtons)$(id).disabled=true;
+useShape('square');requestAnimationFrame(loop);

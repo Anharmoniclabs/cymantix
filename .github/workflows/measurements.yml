@@ -14,6 +14,7 @@ jobs:
           node tools/verify-worklet.cjs
           node tools/verify-field.cjs
           node tools/verify-grains.cjs
+          node tools/verify-source-state.cjs
           node tools/verify-signal.cjs
           node tools/verify-circle-model.cjs
       - run: |
@@ -23,6 +24,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: |
           python3 -m http.server 8765 > /tmp/cymantix-server.log 2>&1 &
+          node tools/verify-recovery.cjs
           node tools/verify-lab.cjs
           node tools/verify-music.cjs
       - uses: actions/upload-artifact@v4
