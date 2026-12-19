@@ -115,41 +115,74 @@ function ensureCtx(){
  physicalModel=new PhysicalPlateModel(ctx,analyser,r=>{plate.pendingReport=r;},message=>{plate.solverFailed=true;plate.level=0;setStatus(message);});physicalModel.configure(plate.set);
  return ctx.resume();
 }
-function mark(id){for(const b of ['bTab','bFile','bMic','bDemo','bTone'])$(b).classList.toggle('go',b===id);}
+function mark(id){for(const b of ['bTab','bFile','bMic','bSystem','bDemo','bTone'])$(b).classList.toggle('go',b===id);}
 function useSource(node,audible,stop){if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=node;stopSrc=stop||null;physicalModel?.configure(plate.set);plate.pendingReport=null;plate.level=0;node.connect(analyser);outGain.gain.value=audible?1:0;}
 function stopAudio(){++sourceRequest;if(stopSrc)stopSrc();if(srcNode)srcNode.disconnect();srcNode=null;stopSrc=null;mark(null);setStatus('Audio stopped. The plate is ringing down.');}
 const stopTracks=stream=>stream.getTracks().forEach(t=>t.stop());
+const captureAudioConstraints={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+const isLoopbackLabel=label=>/monitor of|loopback|stereo mix|what u hear|blackhole|cable output|system audio|\.monitor\b/i.test(label);
+async function refreshInputs(preferLoopback=false){
+ const select=$('inputDevice'),previous=select.value;
+ select.replaceChildren(new Option('Default input (route with system mixer if needed)',''));
+ try{
+  const devices=await navigator.mediaDevices?.enumerateDevices?.()||[];
+  for(const device of devices.filter(d=>d.kind==='audioinput'&&d.deviceId&&d.deviceId!=='default')){
+   select.add(new Option(device.label||'Audio input '+select.options.length,device.deviceId));
+  }
+  if(Array.from(select.options).some(o=>o.value===previous))select.value=previous;
+  if(preferLoopback&&!select.value){
+   const monitor=Array.from(select.options).find(o=>isLoopbackLabel(o.textContent));
+   if(monitor)select.value=monitor.value;
+  }
+ }catch(error){$('inputHint').textContent='Device names are unavailable. Use the default input and route it in your system mixer.';}
+}
+function showSystemInput(){
+ $('systemPanel').hidden=false;
+ refreshInputs(true).catch(()=>{});
+}
+function offerSystemInput(message){
+ showSystemInput();setStatus(message+' For Firefox/Linux, connect a system monitor input below.');
+}
 async function startTab(){
  const request=++sourceRequest;let stream;
  try{
-  if(!navigator.mediaDevices?.getDisplayMedia)throw Error('Tab sharing is unavailable in this browser. Use an audio file, microphone, or a browser that supports sharing tab audio.');
+  if(!navigator.mediaDevices?.getDisplayMedia){offerSystemInput('Direct tab sharing is unavailable.');return;}
   const resumed=ensureCtx();resumed.catch(()=>{});
   // Start the chooser synchronously while the user activation is still present.
-  const captured=navigator.mediaDevices.getDisplayMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  const captured=navigator.mediaDevices.getDisplayMedia({video:true,audio:{...captureAudioConstraints,suppressLocalAudioPlayback:false},preferCurrentTab:false,selfBrowserSurface:'exclude',surfaceSwitching:'include',systemAudio:'include'});
   try{stream=await captured;}catch(error){await resumed.catch(()=>{});throw error;}
   await resumed;
   if(request!==sourceRequest){stopTracks(stream);return;}
-  if(!stream.getAudioTracks().length){stopTracks(stream);setStatus('No audio track was shared. Select a playing browser tab and enable Share tab audio. If your browser or OS does not offer audio sharing, use an audio file or microphone (system monitor input if available).');return;}
+  if(!stream.getAudioTracks().length){stopTracks(stream);offerSystemInput('No audio track was shared. In Chromium, select a playing browser tab and enable Share tab audio. If your browser or OS does not offer tab audio, use the input route.');return;}
   const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stopTracks(stream));mark('bTab');
   for(const track of stream.getTracks())track.addEventListener('ended',()=>{if(srcNode===source)stopAudio();},{once:true});
   setStatus('Measuring shared tab audio. Playback remains in its original tab.');
- }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)setStatus('Tab capture: '+error.message);}
+ }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)offerSystemInput('Tab capture: '+error.message);}
 }
-async function startMic(){
+async function startInput(system=false){
  const request=++sourceRequest;let stream;
  try{
-  if(!navigator.mediaDevices?.getUserMedia)throw Error('Microphone capture is unavailable. Use HTTPS or localhost and a supported browser.');
+  if(!navigator.mediaDevices?.getUserMedia)throw Error('Audio input capture is unavailable. Use HTTPS or localhost and a supported browser.');
   const resumed=ensureCtx();resumed.catch(()=>{});
-  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});}catch(error){await resumed.catch(()=>{});throw error;}
+  const deviceId=system?$('inputDevice').value:'';
+  const constraints={...captureAudioConstraints,...(deviceId?{deviceId:{exact:deviceId}}:{})};
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:constraints,video:false});}catch(error){await resumed.catch(()=>{});throw error;}
   await resumed;
   if(request!==sourceRequest){stopTracks(stream);return;}
-  const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stopTracks(stream));mark('bMic');
-  stream.getAudioTracks()[0].addEventListener('ended',()=>{if(srcNode===source)stopAudio();},{once:true});
-  setStatus('Microphone input. Digital levels include the microphone and device gain.');
- }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)setStatus('Microphone: '+error.message);}
+  const track=stream.getAudioTracks()[0];if(!track)throw Error('Selected input did not supply an audio track.');
+  const source=ctx.createMediaStreamSource(stream);useSource(source,false,()=>stopTracks(stream));mark(system?'bSystem':'bMic');
+  track.addEventListener('ended',()=>{if(srcNode===source)stopAudio();},{once:true});
+  if(system){
+   const label=track.label||'Default audio input';
+   $('inputHint').textContent=isLoopbackLabel(label)?'Monitor input detected. Keep the original YouTube tab playing.':'Input connected. To capture YouTube instead of a microphone, choose a monitor device above or switch this recording stream to Monitor of your output in the Linux sound mixer.';
+   setStatus('Measuring '+label+'. Input monitoring is muted to prevent feedback.');
+   await refreshInputs(false);
+   if(request===sourceRequest&&track.getSettings?.().deviceId&&Array.from($('inputDevice').options).some(o=>o.value===track.getSettings().deviceId))$('inputDevice').value=track.getSettings().deviceId;
+  }else setStatus('Microphone input. Digital levels include the microphone and device gain.');
+ }catch(error){if(stream)stopTracks(stream);if(request===sourceRequest)setStatus((system?'Audio input: ':'Microphone: ')+error.message);}
 }
 async function tone(frequency,demo=false){const request=++sourceRequest;try{await ensureCtx();if(request!==sourceRequest)return;const oscillator=ctx.createOscillator(),gain=ctx.createGain();gain.gain.value=.2;oscillator.connect(gain);oscillator.frequency.value=frequency;oscillator.start();let timer=null;useSource(gain,true,()=>{if(timer)clearInterval(timer);oscillator.stop();});mark(demo?'bDemo':'bTone');if(demo){let i=0;const resonances=plate.mf.filter(f=>f>100&&f<1500);timer=setInterval(()=>{const f=resonances[(++i*3)%resonances.length];oscillator.frequency.setTargetAtTime(f,ctx.currentTime,.06);setStatus('Resonance sweep: '+f.toFixed(1)+' Hz. This is generated test audio.');},7000);}setStatus((demo?'Resonance sweep: ':'Sine input: ')+frequency.toFixed(1)+' Hz · −17 dBFS RMS.');return oscillator;}catch(error){if(request===sourceRequest)setStatus('Tone: '+error.message);}}
-$('bTab').onclick=startTab;$('bMic').onclick=startMic;$('bStop').onclick=stopAudio;$('bFile').onclick=()=> $('fi').click();
+$('bTab').onclick=startTab;$('bMic').onclick=()=>startInput(false);$('bSystem').onclick=showSystemInput;$('bConnectInput').onclick=()=>startInput(true);$('bRefreshInputs').onclick=()=>refreshInputs(true);$('bStop').onclick=stopAudio;$('bFile').onclick=()=> $('fi').click();
 $('au').onended=()=>{if(srcNode===mediaNode)stopAudio();};
 let objectURL=null;
 $('fi').onchange=async()=>{
@@ -173,7 +206,7 @@ async function loadModes(shape){
  if(shape==='circle')return loadFreeCircle(FG);
  const response=await fetch('data/modes_square.bin');if(!response.ok)throw Error('Square model unavailable');const data=await response.arrayBuffer(),dv=new DataView(data),n=dv.getUint32(0,true);if(dv.getUint32(4,true)!==FG)throw Error('Mode grid mismatch');const q=new Int16Array(data,8+6*n),W=Float32Array.from(q,x=>x/32767);return {f:new Float32Array(data,8,n),la:new Uint8Array(data,8+4*n,n),lb:new Uint8Array(data,8+5*n,n),W,physical:true,boundary:'free'};
 }
-const modeSets={},sourceButtons=['bTab','bMic','bFile','bDemo','bTone'];
+const modeSets={},sourceButtons=['bTab','bMic','bSystem','bConnectInput','bFile','bDemo','bTone'];
 function updateEngineBadge(){if(modelReady)$('engineBadge').textContent=(plate.gpu?'GPU · 65,536 grains':'CPU · 8,192 grains')+' · '+plate.mf.length+' modes';}
 async function useShape(shape){
  try{

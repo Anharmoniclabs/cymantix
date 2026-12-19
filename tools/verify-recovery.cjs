@@ -36,6 +36,27 @@ const assert=require('node:assert/strict'),{chromium}=require('playwright');
   await page.waitForFunction(()=>testStream.getAudioTracks()[0].readyState==='ended');
   assert.match(await page.locator('#st').textContent(),/Audio stopped/);
   assert(await page.evaluate(()=>srcNode===null));
+  assert(await page.locator('#systemPanel').isVisible());
+  // Replay real audio from a MediaStream through the system-input path. The
+  // browser device chooser is simulated; the Web Audio / solver path is real.
+  await page.evaluate(()=>{
+   navigator.mediaDevices.enumerateDevices=async()=>[{kind:'audioinput',deviceId:'loopback-test',label:'Monitor of test output'}];
+   navigator.mediaDevices.getUserMedia=async(constraints)=>{
+    window.inputConstraints=constraints;
+    window.loopbackTone=ctx.createOscillator();loopbackTone.frequency.value=660;
+    const gain=ctx.createGain();gain.gain.value=.2;
+    window.loopbackStream=ctx.createMediaStreamDestination();
+    loopbackTone.connect(gain);gain.connect(loopbackStream);loopbackTone.start();
+    return loopbackStream.stream;
+   };
+  });
+  await page.click('#bSystem');
+  await page.waitForFunction(()=>document.querySelector('#inputDevice').value==='loopback-test');
+  await page.click('#bConnectInput');
+  await page.waitForFunction(()=>Math.abs(physicalModel.analysis?.fft.frequencyHz-660)<10);
+  assert(await page.evaluate(()=>inputConstraints.audio.deviceId.exact==='loopback-test'&&outGain.gain.value===0));
+  await page.click('#bStop');
+  await page.waitForFunction(()=>loopbackStream.stream.getAudioTracks()[0].readyState==='ended');
   await page.locator('#fi').setInputFiles({name:'invalid.wav',mimeType:'audio/wav',buffer:Buffer.from('invalid audio')});
   await page.waitForFunction(()=>document.querySelector('#st').textContent.startsWith('Audio file:'));
   assert(await page.evaluate(()=>srcNode===null));
@@ -44,6 +65,6 @@ const assert=require('node:assert/strict'),{chromium}=require('playwright');
   assert(await page.evaluate(()=>!!srcNode));
   await page.click('#bStop');
   assert.deepEqual(errors,[]);
-  console.log('PASS: failed model retry, source controls, initial field, no-audio capture, cancelled capture cleanup, invalid media, tone recovery');
+  console.log('PASS: failed model retry, source controls, initial field, no-audio capture, cancelled capture cleanup, system audio loopback routing/no echo, invalid media, tone recovery');
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
